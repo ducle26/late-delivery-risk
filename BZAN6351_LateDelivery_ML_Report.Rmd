@@ -1,0 +1,708 @@
+---
+title: "Predicting Late Deliveries in a Global Health Supply Chain"
+subtitle: "Comparing Machine Learning Models on USAID Shipment Data from Data.gov"
+author: "Duc (Bill) Le"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  word_document:
+    toc: true
+    toc_depth: 2
+    pandoc_args: ["--columns=10"]   # tables fill the page; column widths follow their content
+  pdf_document:
+    toc: true
+---
+
+```{r setup, include=FALSE}
+# Stakeholders read the report; the full code is printed in the appendix.
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.width = 6.5, fig.height = 4, dpi = 150)
+
+# install.packages(c("ggplot2", "dplyr", "tidyr", "knitr", "caret", "car",
+#                    "rpart", "rpart.plot", "randomForest", "pROC"))
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(knitr)
+library(caret)          # stratified split and confusion matrix
+library(car)            # vif()
+library(rpart)
+library(rpart.plot)
+library(randomForest)
+library(pROC)           # ROC curves and AUC
+
+# Dates in the file use English month names ("2-Jun-06"), so read them in the C locale
+invisible(Sys.setlocale("LC_TIME", "C"))
+set.seed(6351)
+```
+
+```{r load-data}
+# Source: Data.gov, "Supply Chain Shipment Pricing Data" (publisher: USAID).
+# https://catalog.data.gov/dataset/supply-chain-shipment-pricing-data
+# The data.gov record now lists no download file, so the original CSV is kept
+# next to this .Rmd as SCMS_Delivery_History.csv.
+local_file <- "SCMS_Delivery_History.csv"
+if (!file.exists(local_file)) {
+  stop("Save the USAID Supply Chain Shipment Pricing Data CSV next to this .Rmd as '",
+       local_file, "'.")
+}
+raw <- read.csv(local_file, stringsAsFactors = FALSE, encoding = "UTF-8")
+n_rows <- nrow(raw)
+n_cols <- ncol(raw)
+```
+
+```{r exec-calc, ref.label=c("quality-checks", "target", "prep", "split", "eda-rates", "eval-helper", "logit-fit", "logit-eval", "tree-fit", "tree-eval", "eda-size", "rf-fit", "rf-eval", "compare", "compare-text"), include=FALSE}
+# Runs the cleaning, model and evaluation chunks (shown in Sections 3 to 6)
+# early, so the summary can quote their results.
+```
+
+# Executive Summary
+
+**The question.** USAID's Supply Chain Management System (SCMS) shipped HIV medicines and test kits to more than 40 countries, and `r pct(late_rate)` of shipments arrived late. A late antiretroviral (ARV) shipment can leave a clinic without treatment, but planners cannot chase every order. Can a model flag the riskiest shipments when they are scheduled?
+
+**The answer.** I compare logistic regression, a decision tree and a random forest, each trained on `r format(nrow(train), big.mark = ",")` shipments and tested on `r format(nrow(test), big.mark = ",")` unseen ones.
+
+- **The random forest ranks risk best**, with an AUC of `r f3(res["Random forest", "AUC"])`, against `r f3(res["Logistic regression", "AUC"])` for logistic regression and `r f3(res["Decision tree", "AUC"])` for the decision tree.
+- **Reviewing its riskiest 20% of shipments finds `r pct(res["Random forest", "Late caught in top 20%"])` of all late shipments**, against about 20% at random.
+- **The main drivers** are `r imp_labels[1]`, `r imp_labels[2]` and `r imp_labels[3]`.
+
+**What we recommend.**
+
+1. Score open shipments weekly with the random forest and review the riskiest 20% first.
+2. Use logistic regression odds ratios to explain each flag.
+3. Review the riskiest lanes: RDC truck and direct ocean shipments.
+
+# 1. Define Objectives
+
+## 1.1 Business problem
+
+SCMS bought HIV medicines and test kits and delivered them to Ministry of Health warehouses and clinics, either straight from the vendor ("Direct Drop") or from SCMS regional distribution centers ("From RDC"). A missed delivery date can leave a country short of medicine.
+
+Planners have limited time to follow up with vendors and arrange expedites, and no way to tell which scheduled shipments are most likely to slip.
+
+## 1.2 Questions this report answers
+
+1. Can facts known at planning time predict whether a shipment will be **late** (delivered after its scheduled date)?
+2. Which of three machine learning models, compared on the same data and the same test set, predicts late shipments best?
+3. Which factors drive late deliveries?
+4. How should the planning team use the best model to decide which shipments to follow up first?
+
+## 1.3 Problem type and success measures
+
+This is a **binary classification** problem. The target is `late`, with Late as the positive class.
+
+| Measure | What it tells us | Why it matters here |
+|----------|---------------------|---------------------|
+| Recall | Share of late shipments the model flags | A missed late shipment can mean a stock-out at a clinic |
+| Precision | Share of flagged shipments that are truly late | Low precision wastes follow-up time |
+| AUC | How well the model ranks late shipments above on-time ones (1 = perfect, 0.5 = random) | The team will act on a ranked list, so ranking matters most |
+| Late found in top 20% | Share of late shipments found when the team reviews only the riskiest 20% | Matches how much follow-up the team can do |
+
+Accuracy is a poor measure here: with one shipment in nine late, calling every shipment on time is already close to 90% accurate.
+
+# 2. Data Collection & Understanding
+
+## 2.1 Source
+
+The data is USAID's **Supply Chain Shipment Pricing Data**, listed on Data.gov (USAID, 2017). It covers ARV and HIV lab shipments under PEPFAR from `r min(format(as.Date(raw$Scheduled.Delivery.Date, "%d-%b-%y"), "%Y"))` to `r max(format(as.Date(raw$Scheduled.Delivery.Date, "%d-%b-%y"), "%Y"))`, one row per shipment line. The Data.gov record no longer lists a download file, so I use a saved copy of the original CSV (`r format(n_rows, big.mark = ",")` rows, `r n_cols` columns).
+
+## 2.2 What the data holds
+
+Table: Table 1. The 33 columns, grouped by what they describe
+
+| Group | Columns | Count |
+|------------|------------------------------------------|-------|
+| IDs | ID, Project Code, PQ #, PO / SO #, ASN/DN # | 5 |
+| Dates | PQ First Sent, PO Sent to Vendor, Scheduled Delivery, Delivered to Client, Delivery Recorded | 5 |
+| Logistics | Country, Managed By, Fulfill Via, Vendor INCO Term, Shipment Mode, Vendor, Manufacturing Site | 7 |
+| Product | Product Group, Sub Classification, Item Description, Molecule/Test Type, Brand, Dosage, Dosage Form, First Line Designation | 8 |
+| Quantity and price | Unit of Measure, Line Item Quantity, Line Item Value, Pack Price, Unit Price | 5 |
+| Weight and cost | Weight (kg), Freight Cost (USD), Line Item Insurance (USD) | 3 |
+
+```{r peek}
+peek <- head(raw[, c("Country", "Fulfill.Via", "Shipment.Mode", "Scheduled.Delivery.Date",
+                     "Delivered.to.Client.Date", "Product.Group", "Line.Item.Value")])
+peek <- data.frame(Country = peek$Country,
+                   `Route and mode` = paste(peek$Fulfill.Via, "by", peek$Shipment.Mode),
+                   Scheduled = peek$Scheduled.Delivery.Date,
+                   Delivered = peek$Delivered.to.Client.Date,
+                   `Value (USD)` = format(round(peek$Line.Item.Value), big.mark = ","),
+                   check.names = FALSE)
+kable(peek, align = "llllr",
+      caption = "Table 2. First six rows (selected columns)")
+```
+
+There is no "late" column, so Section 3 builds one from the scheduled and delivered dates.
+
+## 2.3 First look at quality
+
+```{r quality-checks}
+n_dup_id <- sum(duplicated(raw$ID))
+na_cols  <- colSums(is.na(raw))
+na_cols  <- na_cols[na_cols > 0]
+
+# Text placeholders that stand in for missing values
+placeholder_count <- function(x, pattern) sum(grepl(pattern, x))
+placeholders <- data.frame(
+  Column = c("PO Sent to Vendor Date", "PO Sent to Vendor Date",
+             "PQ First Sent to Client Date", "Weight (kg)", "Freight Cost (USD)"),
+  Placeholder = c("N/A - From RDC", "Date Not Captured", "Pre-PQ Process",
+                  "Text, not a number", "Text, not a number"),
+  Rows = c(placeholder_count(raw$PO.Sent.to.Vendor.Date, "^N/A - From RDC$"),
+           placeholder_count(raw$PO.Sent.to.Vendor.Date, "^Date Not Captured$"),
+           placeholder_count(raw$PQ.First.Sent.to.Client.Date, "^Pre-PQ Process$"),
+           sum(is.na(suppressWarnings(as.numeric(raw$Weight..Kilograms.)))),
+           sum(is.na(suppressWarnings(as.numeric(raw$Freight.Cost..USD.))))))
+managed_pmo <- mean(raw$Managed.By == "PMO - US")
+placeholders$Rows <- format(placeholders$Rows, big.mark = ",")
+kable(placeholders, align = "llr", caption = "Table 3. Text placeholders that hide missing values")
+```
+
+There are `r if (n_dup_id == 0) "no" else n_dup_id` duplicate IDs, and only Line Item Insurance has true `NA` values (`r na_cols[1]` rows). The bigger issue is text placeholders such as "Date Not Captured" (Table 3), which `is.na()` misses. Section 3 handles them.
+
+# 3. Data Cleaning & Preparation
+
+## 3.1 Build the target
+
+```{r target}
+ship <- raw %>%
+  mutate(sched     = as.Date(Scheduled.Delivery.Date, "%d-%b-%y"),
+         deliv     = as.Date(Delivered.to.Client.Date, "%d-%b-%y"),
+         days_late = as.numeric(deliv - sched),
+         late      = factor(ifelse(days_late > 0, "Late", "OnTime"),
+                            levels = c("OnTime", "Late")),
+         year      = as.integer(format(sched, "%Y")))
+
+n_bad_dates <- sum(is.na(ship$sched) | is.na(ship$deliv))
+late_rate   <- mean(ship$late == "Late")
+n_late      <- sum(ship$late == "Late")
+med_late    <- median(ship$days_late[ship$late == "Late"])
+
+pct <- function(x, d = 1) paste0(format(round(100 * x, d), nsmall = d), "%")
+f3  <- function(x) format(round(x, 3), nsmall = 3)
+```
+
+**Target.** A shipment is **Late** if it reaches the client after its scheduled date. All dates parse (`r n_bad_dates` failures). **`r format(n_late, big.mark = ",")` shipments (`r pct(late_rate)`) are late**, and half of them by more than `r med_late` days.
+
+## 3.2 Choose the predictors
+
+The model may only use facts known *before* a shipment moves. I remove these columns:
+
+| Columns removed | Reason |
+|--------------------|----------------------|
+| Delivered to Client Date, Delivery Recorded Date | They define the target, so using them would leak the answer |
+| Freight Cost, Line Item Insurance | Known only after the shipment is invoiced; Freight Cost is also text for `r pct(mean(is.na(suppressWarnings(as.numeric(raw$Freight.Cost..USD.)))), 0)` of rows |
+| ID, Project Code, PQ #, PO / SO #, ASN/DN # | Reference numbers with no meaning for prediction |
+| Item Description, Molecule/Test Type, Brand, Dosage, Dosage Form, Manufacturing Site, Unit of Measure, Unit Price | Free text with many values (`r length(unique(raw$Item.Description))` item descriptions, `r length(unique(raw$Manufacturing.Site))` sites), already summed up by Sub Classification and Pack Price |
+| Managed By | `r pct(managed_pmo)` of rows have the same value |
+| Weight (kg) | Text for `r pct(mean(is.na(suppressWarnings(as.numeric(raw$Weight..Kilograms.)))), 0)` of rows |
+| PO Sent and PQ Sent dates | Mostly placeholders (Table 3) |
+| Vendor INCO Term, Product Group | Repeat what Fulfill Via, Vendor and Sub Classification already show |
+
+## 3.3 Clean and group the predictors
+
+```{r prep}
+top_countries <- names(sort(table(ship$Country), decreasing = TRUE))[1:10]
+top_vendors   <- ship %>% filter(Fulfill.Via == "Direct Drop") %>%
+  count(Vendor, sort = TRUE) %>% slice(1:5) %>% pull(Vendor)
+# Short labels so the tree plot stays readable; any other vendor keeps its own name
+short_labels <- c("Orgenics, Ltd" = "Orgenics", "S. BUYS WHOLESALER" = "S. Buys",
+                  "Aurobindo Pharma Limited" = "Aurobindo", "Trinity Biotech, Plc" = "Trinity",
+                  "ABBVIE LOGISTICS (FORMERLY ABBOTT LOGISTICS BV)" = "AbbVie")
+short_name <- function(x) ifelse(x %in% names(short_labels), short_labels[x], x)
+
+ship <- ship %>%
+  mutate(
+    mode = factor(ifelse(Shipment.Mode == "N/A", "Not recorded", Shipment.Mode),
+                  levels = c("Air", "Air Charter", "Truck", "Ocean", "Not recorded")),
+    # "Other" (the smaller countries) is listed first so it is the base level
+    country = factor(ifelse(Country %in% top_countries, Country, "Other"),
+                     levels = c("Other", top_countries)),
+    vendor = case_when(Fulfill.Via == "From RDC" ~ "SCMS RDC",
+                       Vendor %in% top_vendors   ~ short_name(Vendor),
+                       TRUE                      ~ "Other direct vendor"),
+    vendor = factor(vendor, levels = c("SCMS RDC", short_name(top_vendors),
+                                       "Other direct vendor")),
+    product = factor(case_when(Sub.Classification == "Adult"     ~ "Adult ARV",
+                               Sub.Classification == "Pediatric" ~ "Pediatric ARV",
+                               Sub.Classification == "HIV test"  ~ "HIV test",
+                               TRUE ~ "Other (ancillary, malaria)"),
+                     levels = c("Adult ARV", "Pediatric ARV", "HIV test",
+                                "Other (ancillary, malaria)")),
+    log_value      = log10(Line.Item.Value + 1),
+    log_pack_price = log10(Pack.Price + 1)
+  )
+
+model_df <- ship %>% select(late, vendor, mode, country, product, log_value, log_pack_price)
+n_model_na <- sum(!complete.cases(model_df))
+```
+
+| Predictor | How I built it |
+|----------|------------------------------|
+| vendor | "SCMS RDC" for warehouse orders (so it also carries Fulfill Via), the five largest direct vendors, and "Other direct vendor" for the other `r length(unique(ship$Vendor[ship$Fulfill.Via == "Direct Drop"])) - 5` |
+| mode | Air, Air Charter, Truck, Ocean, or "Not recorded" (`r sum(ship$Shipment.Mode == "N/A")` rows marked N/A) |
+| country | The ten largest countries, plus "Other" for the other `r length(unique(ship$Country)) - 10` |
+| product | Adult ARV, Pediatric ARV, HIV test, or "Other" (ancillary and malaria) |
+| log_value | log10 of line item value (USD) + 1 |
+| log_pack_price | log10 of pack price (USD) + 1 |
+
+**Why group and transform.** Small groups give unstable estimates, so I fold them into larger ones. Value and pack price are heavily skewed, so I use log10 values. I leave out quantity because value equals quantity times pack price. The final data has `r if (n_model_na == 0) "no" else n_model_na` missing values.
+
+## 3.4 Train and test split
+
+```{r split}
+set.seed(6351)
+train_idx <- createDataPartition(model_df$late, p = 0.70, list = FALSE)
+train <- model_df[train_idx, ]
+test  <- model_df[-train_idx, ]
+split_tab <- data.frame(Set = c("Training", "Test"),
+                        Shipments = format(c(nrow(train), nrow(test)), big.mark = ","),
+                        `Late shipments` = c(sum(train$late == "Late"), sum(test$late == "Late")),
+                        `Late rate` = c(pct(mean(train$late == "Late")),
+                                        pct(mean(test$late == "Late"))),
+                        check.names = FALSE)
+kable(split_tab, align = "lrrr", caption = "Table 4. Stratified 70/30 split")
+```
+
+I split the data 70/30, keeping the same late share in both sets (Table 4). Models are judged only on the test set.
+
+# 4. Exploratory Data Analysis
+
+## 4.1 How late is late?
+
+```{r eda-target, fig.height=3.2, fig.cap="Figure 1. Days late for the shipments that missed their date (capped at 120 days for display)."}
+ship %>% filter(late == "Late") %>%
+  mutate(days_shown = pmin(days_late, 120)) %>%
+  ggplot(aes(days_shown)) +
+  geom_histogram(binwidth = 5, fill = "#c05621", color = "white") +
+  labs(x = "Days after scheduled delivery date", y = "Shipments") +
+  theme_minimal(base_size = 10)
+```
+
+```{r eda-days}
+late_days   <- ship$days_late[ship$late == "Late"]
+share_30    <- mean(late_days <= 30)
+share_60plus <- mean(late_days > 60)
+```
+
+Most late shipments miss by days or weeks: `r pct(share_30, 0)` arrive within 30 days of schedule, while `r pct(share_60plus, 0)` are more than 60 days late (Figure 1).
+
+## 4.2 Which routes run late?
+
+```{r eda-rates}
+rate_by <- function(var) {
+  ship %>% group_by(level = .data[[var]]) %>%
+    summarise(Shipments = n(), late_rate = mean(late == "Late"), .groups = "drop") %>%
+    mutate(variable = var)
+}
+r_fulfill <- rate_by("Fulfill.Via")
+r_mode    <- rate_by("mode")
+r_country <- rate_by("country")
+r_vendor  <- rate_by("vendor")
+r_product <- rate_by("product")
+r_first   <- rate_by("First.Line.Designation")
+r_year    <- rate_by("year")
+
+rdc_rate    <- r_fulfill$late_rate[r_fulfill$level == "From RDC"]
+direct_rate <- r_fulfill$late_rate[r_fulfill$level == "Direct Drop"]
+mode_rates  <- setNames(r_mode$late_rate, r_mode$level)
+
+mode_fulfill <- ship %>%
+  group_by(Fulfill.Via, mode) %>%
+  summarise(Shipments = n(), late_rate = mean(late == "Late"), .groups = "drop") %>%
+  filter(Shipments >= 30)
+rdc_truck <- mode_fulfill$late_rate[mode_fulfill$Fulfill.Via == "From RDC" & mode_fulfill$mode == "Truck"]
+dd_air    <- mode_fulfill$late_rate[mode_fulfill$Fulfill.Via == "Direct Drop" & mode_fulfill$mode == "Air"]
+dd_truck  <- mode_fulfill$late_rate[mode_fulfill$Fulfill.Via == "Direct Drop" & mode_fulfill$mode == "Truck"]
+dd_ocean  <- mode_fulfill$late_rate[mode_fulfill$Fulfill.Via == "Direct Drop" & mode_fulfill$mode == "Ocean"]
+rdc_air   <- mode_fulfill$late_rate[mode_fulfill$Fulfill.Via == "From RDC" & mode_fulfill$mode == "Air"]
+```
+
+```{r eda-mode, fig.height=3.4, fig.cap="Figure 2. Late rate by shipment mode, split by fulfillment route (groups with 30 or more shipments)."}
+ggplot(mode_fulfill, aes(mode, late_rate, fill = Fulfill.Via)) +
+  geom_col(position = position_dodge(preserve = "single")) +
+  geom_text(aes(label = pct(late_rate, 0)), position = position_dodge(width = 0.9),
+            vjust = -0.3, size = 3) +
+  scale_y_continuous(labels = scales::percent, expand = expansion(mult = c(0, 0.12))) +
+  scale_fill_manual(values = c("Direct Drop" = "#2b6cb0", "From RDC" = "#c05621")) +
+  labs(x = NULL, y = "Late rate", fill = NULL) +
+  theme_minimal(base_size = 10) + theme(legend.position = "top")
+```
+
+**Route and mode.** RDC orders were late `r pct(rdc_rate)` of the time, against `r pct(direct_rate)` for direct orders. Mode matters differently on each route (Figure 2): for direct orders ocean is riskiest (`r pct(dd_ocean)`) and truck safest (`r pct(dd_truck)`), while for RDC orders truck is riskiest (`r pct(rdc_truck)`). Tree-based models pick up this kind of interaction on their own; logistic regression does not.
+
+```{r eda-country, fig.height=3.6, fig.cap="Figure 3. Late rate by destination country. The dashed line is the overall late rate."}
+r_country %>%
+  mutate(level = reorder(as.character(level), late_rate)) %>%
+  ggplot(aes(late_rate, level)) +
+  geom_col(fill = "#2f855a") +
+  geom_vline(xintercept = late_rate, linetype = "dashed") +
+  geom_text(aes(label = paste0(pct(late_rate, 0), "  (n=", Shipments, ")")),
+            hjust = -0.1, size = 2.8) +
+  scale_x_continuous(labels = scales::percent, expand = expansion(mult = c(0, 0.35))) +
+  labs(x = "Late rate", y = NULL) +
+  theme_minimal(base_size = 10)
+```
+
+**Country.** The late rate runs from `r pct(min(r_country$late_rate))` in `r as.character(r_country$level[which.min(r_country$late_rate)])` to `r pct(max(r_country$late_rate))` in `r as.character(r_country$level[which.max(r_country$late_rate)])` (Figure 3), likely reflecting customs and road conditions the data does not record.
+
+```{r eda-vendor-product}
+vp <- bind_rows(r_vendor %>% mutate(Group = "Vendor"),
+                r_product %>% mutate(Group = "Product"),
+                r_first %>% mutate(Group = "First-line drug")) %>%
+  transmute(Group, Level = as.character(level),
+            Shipments = format(Shipments, big.mark = ","), `Late rate` = pct(late_rate))
+vp$Group[duplicated(vp$Group)] <- ""   # show each group name once
+kable(vp, align = "llrr", caption = "Table 5. Late rate by vendor, product and first-line designation")
+```
+
+**Vendor and product.** Late rates vary widely by vendor, and ARVs run late more often than test kits (Table 5). First-line status makes almost no difference (`r pct(r_first$late_rate[r_first$level == "Yes"])` vs. `r pct(r_first$late_rate[r_first$level == "No"])`), so I leave it out.
+
+## 4.3 Do larger orders run late more often?
+
+```{r eda-box, fig.height=3.2, fig.cap="Figure 4. Order value and pack price (log10 scale) for on-time and late shipments."}
+ship %>%
+  select(late, `Line item value (log10 USD)` = log_value,
+         `Pack price (log10 USD)` = log_pack_price) %>%
+  pivot_longer(-late, names_to = "measure", values_to = "value") %>%
+  ggplot(aes(late, value, fill = late)) +
+  geom_boxplot(outlier.size = 0.5) +
+  facet_wrap(~ measure, scales = "free_y") +
+  scale_fill_manual(values = c("OnTime" = "#2b6cb0", "Late" = "#c05621")) +
+  labs(x = NULL, y = NULL) +
+  theme_minimal(base_size = 10) + theme(legend.position = "none")
+```
+
+```{r eda-size}
+med_val <- tapply(ship$Line.Item.Value, ship$late, median)
+cor_num <- cor(ship$log_value, ship$log_pack_price)
+```
+
+Yes. The median order value is $`r format(round(med_val["Late"]), big.mark = ",")` for late shipments against $`r format(round(med_val["OnTime"]), big.mark = ",")` for on-time ones (Figure 4). Pack price differs less, and the two are only weakly correlated (`r round(cor_num, 2)`), so both stay in.
+
+## 4.4 Has lateness changed over time?
+
+```{r eda-year, fig.height=3, fig.cap="Figure 5. Late rate by year of scheduled delivery."}
+ggplot(r_year, aes(level, late_rate)) +
+  geom_line(color = "#2b6cb0") + geom_point(color = "#2b6cb0") +
+  scale_x_continuous(breaks = r_year$level) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = "Scheduled delivery year", y = "Late rate") +
+  theme_minimal(base_size = 10)
+```
+
+The late rate stayed under `r pct(max(r_year$late_rate[r_year$level <= 2009]), 0)` through 2009, then ran between `r pct(min(r_year$late_rate[r_year$level >= 2010]), 0)` and `r pct(max(r_year$late_rate[r_year$level >= 2010]), 0)` (Figure 5). I leave year out, since a model for future shipments cannot learn from a year it has never seen.
+
+## 4.5 EDA takeaways for the model
+
+1. **Late shipments are the minority** (`r pct(late_rate)`), so I judge models on recall, AUC and late shipments found in a short review list, not accuracy.
+2. **Most predictors are categories with combined effects** (Figure 2), which favors tree-based models.
+3. **Logistic regression is still useful**, because its odds ratios explain each driver in plain terms.
+
+All three models use the same six predictors.
+
+# 5. Data Modeling & Analysis
+
+```{r eval-helper}
+# Confusion matrix and measures at a 0.5 cut-off
+evaluate <- function(prob) {
+  pred <- factor(ifelse(prob >= 0.5, "Late", "OnTime"), levels = c("OnTime", "Late"))
+  confusionMatrix(pred, test$late, positive = "Late", mode = "everything")
+}
+# Share of all late shipments found when the team reviews the riskiest share of shipments
+# (ties in the score are broken at random, which matters for the tree)
+caught_top <- function(prob, share = 0.20) {
+  n_flag  <- ceiling(share * length(prob))
+  set.seed(6351)
+  flagged <- rank(-prob, ties.method = "random") <= n_flag
+  sum(test$late[flagged] == "Late") / sum(test$late == "Late")
+}
+```
+
+## 5.1 Logistic regression
+
+Logistic regression models the log-odds of a late delivery, so every prediction is a probability between 0 and 1.
+
+```{r logit-fit}
+logit_model <- glm(late ~ vendor + mode + country + product + log_value + log_pack_price,
+                   data = train, family = binomial)
+logit_coef <- summary(logit_model)$coefficients
+p_vals <- logit_coef[, "Pr(>|z|)"]
+term_label <- function(x) {
+  x <- sub("^\\(Intercept\\)$", "Intercept", x)
+  x <- sub("^vendor", "Vendor: ", x)
+  x <- sub("^mode", "Mode: ", x)
+  x <- sub("^country", "Country: ", x)
+  x <- sub("^product", "Product: ", x)
+  x <- sub("^log_value$", "Order value (log10 USD)", x)
+  sub("^log_pack_price$", "Pack price (log10 USD)", x)
+}
+or_tab <- data.frame(Term = term_label(rownames(logit_coef)),
+                     `Odds ratio` = round(exp(logit_coef[, "Estimate"]), 2),
+                     `p-value` = ifelse(p_vals < 0.001, "< 0.001", sprintf("%.3f", p_vals)),
+                     check.names = FALSE, row.names = NULL)
+kable(or_tab, align = "lrr", caption = "Table 6. Logistic regression odds ratios (training data)")
+
+gvif <- vif(logit_model)
+max_adj_gvif <- max(gvif[, "GVIF^(1/(2*Df))"])
+or_all    <- exp(coef(logit_model))
+or_value  <- or_all["log_value"]
+p_of      <- function(term) ifelse(p_vals[term] < 0.001, "< 0.001", sprintf("= %.3f", p_vals[term]))
+or_ctry   <- or_all[grep("^country", names(or_all))]
+top_ctry  <- sub("^country", "", names(which.max(or_ctry)))   # South Africa
+n_sa        <- sum(ship$Country == "South Africa")
+n_sa_direct <- sum(ship$Country == "South Africa" & ship$Fulfill.Via == "Direct Drop")
+sa_aur    <- with(ship, mean(late[Country == "South Africa" & grepl("Aurobindo", Vendor)] == "Late"))
+null_dev  <- logit_model$null.deviance
+resid_dev <- logit_model$deviance
+```
+
+**Reading Table 6.** Each odds ratio compares a level with its base (vendor SCMS RDC, mode Air, country `r levels(train$country)[1]`, product Adult ARV). Above 1 raises the odds of a late delivery.
+
+- **Vendor:** most direct vendors sit far below 1, matching Figure 2. Orgenics is the exception (`r round(or_all["vendorOrgenics"], 2)`).
+- **Mode:** truck has `r round(or_all["modeTruck"], 2)` times the odds of air (p `r p_of("modeTruck")`). Ocean is not significant (p `r p_of("modeOcean")`), likely because almost all ocean shipments are direct orders.
+- **Country:** South Africa is highest (`r round(or_all["countrySouth Africa"], 2)`). `r if (n_sa_direct == n_sa) "All" else n_sa_direct` of its orders shipped direct, and its Aurobindo orders were late `r pct(sa_aur, 0)` of the time.
+- **Order size and price:** a tenfold larger order multiplies the odds by `r round(or_value, 2)`, while a tenfold higher pack price lowers them (`r round(or_all["log_pack_price"], 2)`).
+
+**Model fit.** Deviance falls from `r format(round(null_dev), big.mark = ",")` to `r format(round(resid_dev), big.mark = ",")`, and the largest adjusted GVIF is `r round(max_adj_gvif, 2)`, so the predictors do not overlap.
+
+```{r logit-eval}
+logit_prob <- predict(logit_model, test, type = "response")
+logit_cm   <- evaluate(logit_prob)
+```
+
+## 5.2 Decision tree
+
+The tree splits shipments step by step on the question that best separates late from on-time (Gini impurity). I prune it to the size with the lowest cross-validated error, using `printcp()` as in class.
+
+```{r tree-fit}
+# First try: a plain tree, pruned at the lowest cross-validated error
+set.seed(6351)
+tree_plain  <- rpart(late ~ ., data = train, method = "class",
+                     control = rpart.control(cp = 0.001))
+cp_plain    <- tree_plain$cptable[which.min(tree_plain$cptable[, "xerror"]), "CP"]
+leaves_plain <- sum(prune(tree_plain, cp = cp_plain)$frame$var == "<leaf>")
+
+# Second try: tell the tree to treat late and on-time shipments as equally common
+set.seed(6351)
+tree_full <- rpart(late ~ ., data = train, method = "class",
+                   parms = list(prior = c(0.5, 0.5)),
+                   control = rpart.control(cp = 0.001))
+best_cp    <- tree_full$cptable[which.min(tree_full$cptable[, "xerror"]), "CP"]
+tree_model <- prune(tree_full, cp = best_cp)
+n_leaves   <- sum(tree_model$frame$var == "<leaf>")
+first_split <- as.character(tree_model$frame$var[1])
+
+# A smaller version (about 7 leaves) for the figure, so it fits on one page
+cp_show   <- tree_full$cptable[which.min(abs(tree_full$cptable[, "nsplit"] - 6)), "CP"]
+tree_show <- prune(tree_full, cp = cp_show)
+```
+
+**Handling the imbalance.** The plain tree prunes to `r if (leaves_plain == 1) "a single leaf" else paste(leaves_plain, "leaves")` and calls every shipment on time, since only `r pct(late_rate)` are late. Setting equal priors (`parms = list(prior = c(0.5, 0.5))`) makes a missed late shipment count as much as a false alarm. The pruned tree then has `r n_leaves` leaves.
+
+```{r tree-cp, fig.height=3.2, fig.cap="Figure 6. Cross-validated error by tree size (equal priors). The pruned tree uses the size with the lowest error."}
+plotcp(tree_full)
+```
+
+```{r tree-plot, fig.height=5, fig.cap="Figure 7. First splits of the decision tree (pruned back to a few leaves so it can be read). Each box shows the predicted class, the share of late shipments in the box (weighted by the equal priors), and the share of training shipments that reach it."}
+rpart.plot(tree_show, extra = 106, box.palette = c("#bee3f8", "#fbd38d"),
+           type = 2, under = TRUE, fallen.leaves = TRUE)
+```
+
+**Reading the tree.** Figure 7 shows the first `r sum(tree_show$frame$var == "<leaf>")` leaves. The first split, on **`r first_split`**, separates the low-risk direct vendors from RDC, Orgenics and Aurobindo orders. Lower branches split on `r knitr::combine_words(c(mode = "shipment mode", country = "country", vendor = "vendor", product = "product", log_value = "order value", log_pack_price = "pack price")[setdiff(unique(as.character(tree_show$frame$var)), c("<leaf>", first_split))], oxford_comma = FALSE)`. Each path reads as an if-then rule.
+
+```{r tree-eval}
+tree_prob <- predict(tree_model, test, type = "prob")[, "Late"]
+tree_cm   <- evaluate(tree_prob)
+```
+
+## 5.3 Random forest
+
+The random forest averages 500 trees, each grown on a bootstrap sample with a random subset of predictors at each split. I keep the default `mtry` of 2.
+
+```{r rf-fit}
+set.seed(6351)
+rf_model <- randomForest(late ~ ., data = train, ntree = 500, importance = TRUE)
+oob_err  <- rf_model$err.rate[rf_model$ntree, "OOB"]
+imp      <- importance(rf_model, type = 1)                   # mean decrease in accuracy
+imp_rank <- rownames(imp)[order(imp[, 1], decreasing = TRUE)]
+labels_plain <- c(country = "destination country", log_value = "order value",
+                  log_pack_price = "pack price", mode = "shipment mode",
+                  vendor = "vendor and route", product = "product type")
+imp_labels <- unname(labels_plain[imp_rank])
+```
+
+```{r rf-oob, fig.height=3.2, fig.cap="Figure 8. Out-of-bag (OOB) error as trees are added."}
+plot(rf_model, main = "")
+legend("right", legend = colnames(rf_model$err.rate), col = 1:3, lty = 1:3, cex = 0.8)
+```
+
+**Error.** The out-of-bag error is `r pct(oob_err)`, about the same as calling every shipment on time, and it levels off well before 500 trees (Figure 8). This is why I compare models on ranking, not the 0.5 cut-off.
+
+```{r rf-imp, fig.height=3.4, fig.cap="Figure 9. Random forest variable importance (mean decrease in accuracy)."}
+varImpPlot(rf_model, type = 1, main = "")
+```
+
+**Variable importance.** Figure 9 shows the drop in accuracy when each predictor is scrambled (I avoid Gini importance, which favors numeric predictors). The top three are **`r imp_labels[1]`**, **`r imp_labels[2]`** and **`r imp_labels[3]`**, but every predictor adds something.
+
+```{r rf-eval}
+rf_prob <- predict(rf_model, test, type = "prob")[, "Late"]
+rf_cm   <- evaluate(rf_prob)
+```
+
+## 5.4 Model evaluation on the test set
+
+```{r compare}
+models <- list("Logistic regression" = list(cm = logit_cm, p = logit_prob),
+               "Decision tree"       = list(cm = tree_cm,  p = tree_prob),
+               "Random forest"       = list(cm = rf_cm,    p = rf_prob))
+
+res <- t(sapply(models, function(m) c(
+  Accuracy                 = unname(m$cm$overall["Accuracy"]),
+  `Recall (0.5 cut-off)`   = unname(m$cm$byClass["Recall"]),
+  `Precision (0.5 cut-off)`= unname(m$cm$byClass["Precision"]),
+  Specificity              = unname(m$cm$byClass["Specificity"]),
+  AUC                      = as.numeric(auc(roc(test$late, m$p, levels = c("OnTime", "Late"),
+                                                direction = "<", quiet = TRUE))),
+  `Late caught in top 20%` = caught_top(m$p))))
+
+best_model <- rownames(res)[which.max(res[, "AUC"])]
+no_info    <- mean(test$late == "OnTime")
+
+# Display version: percentages for rates, three decimals for AUC
+show_pct <- function(x) ifelse(is.na(x), "n/a", pct(x))   # n/a: nothing flagged, so no precision
+res_show <- data.frame(
+  Measure = c("Accuracy (0.5 cut-off)", "Recall (0.5 cut-off)", "Precision (0.5 cut-off)",
+              "Specificity (0.5 cut-off)", "AUC", "Late found in top 20%"),
+  sapply(rownames(res), function(m) c(show_pct(res[m, 1:4]), f3(res[m, "AUC"]),
+                                      pct(res[m, "Late caught in top 20%"]))),
+  check.names = FALSE, row.names = NULL)
+kable(res_show, align = "lrrr",
+      caption = "Table 7. Test set performance of the three models")
+```
+
+```{r cms}
+cm_tab <- do.call(rbind, lapply(names(models), function(n) {
+  t <- models[[n]]$cm$table
+  data.frame(Model = n, `Late, caught` = t["Late", "Late"], `Late, missed` = t["OnTime", "Late"],
+             `False alarms` = t["Late", "OnTime"],
+             `On time, cleared` = format(t["OnTime", "OnTime"], big.mark = ","),
+             check.names = FALSE)
+}))
+kable(cm_tab, align = "lrrrr", caption = "Table 8. Confusion matrix counts at a 0.5 cut-off (test set)")
+```
+
+```{r compare-text}
+n_flag_05 <- sapply(models, function(m) sum(m$cm$table["Late", ]))
+rank_auc  <- rownames(res)[order(res[, "AUC"], decreasing = TRUE)]
+```
+
+**The 0.5 cut-off.** This cut-off is not a fair test here (Tables 7 and 8). Logistic regression flags `r if (n_flag_05["Logistic regression"] == 0) "no" else n_flag_05["Logistic regression"]` shipments and the random forest only `r n_flag_05["Random forest"]`, so both score about the `r pct(no_info)` a "never late" guess would. The tree, with its equal priors, flags `r format(n_flag_05["Decision tree"], big.mark = ",")` and catches `r pct(res["Decision tree", "Recall (0.5 cut-off)"], 0)` of late shipments, but only `r pct(res["Decision tree", "Precision (0.5 cut-off)"], 0)` of its flags are correct.
+
+**Ranking.** On AUC and the top-20% measure, which need no cut-off, the **`r tolower(best_model)`** is best (AUC `r f3(res[best_model, "AUC"])`; `r pct(res[best_model, "Late caught in top 20%"])` of late shipments in its top 20%). The `r tolower(rank_auc[2])` (`r f3(res[rank_auc[2], "AUC"])`) and `r tolower(rank_auc[3])` (`r f3(res[rank_auc[3], "AUC"])`) trail closely. This fits the EDA: trees handle the combined category effects, and averaging 500 trees gives a finer score than one tree's `r n_leaves` risk levels.
+
+# 6. Visualization & Reporting: Dashboard View
+
+```{r roc, fig.height=4, fig.cap="Figure 10. ROC curves on the test set. The closer a curve sits to the top-left corner, the better the model ranks late shipments above on-time ones."}
+model_cols <- c("Logistic regression" = "#2b6cb0", "Decision tree" = "#2f855a",
+                "Random forest" = "#c05621")
+roc_df <- bind_rows(lapply(names(models), function(n) {
+  r <- roc(test$late, models[[n]]$p, levels = c("OnTime", "Late"), direction = "<", quiet = TRUE)
+  data.frame(Model = paste0(n, " (AUC ", f3(as.numeric(auc(r))), ")"),
+             fpr = 1 - r$specificities, tpr = r$sensitivities)
+}))
+ggplot(roc_df, aes(fpr, tpr, color = Model)) +
+  geom_line(linewidth = 0.8) +
+  geom_abline(linetype = "dashed", color = "gray50") +
+  scale_color_manual(values = setNames(model_cols, unique(roc_df$Model))) +
+  labs(x = "False alarm rate (1 - specificity)", y = "Recall (sensitivity)", color = NULL) +
+  theme_minimal(base_size = 10) + theme(legend.position = "bottom", legend.direction = "vertical")
+```
+
+```{r gains, fig.height=3.8, fig.cap="Figure 11. Share of all late shipments found when the team reviews the riskiest X% of shipments. The dashed line is random picking."}
+shares <- seq(0, 1, by = 0.05)
+gains_df <- bind_rows(lapply(names(models), function(n) {
+  data.frame(Model = n, share = shares,
+             caught = sapply(shares, function(s) if (s == 0) 0 else caught_top(models[[n]]$p, s)))
+}))
+ggplot(gains_df, aes(share, caught, color = Model)) +
+  geom_line(linewidth = 0.8) +
+  geom_abline(linetype = "dashed", color = "gray50") +
+  geom_vline(xintercept = 0.2, linetype = "dotted") +
+  scale_x_continuous(labels = scales::percent) +
+  scale_y_continuous(labels = scales::percent) +
+  scale_color_manual(values = model_cols) +
+  labs(x = "Share of shipments reviewed (riskiest first)",
+       y = "Share of late shipments found", color = NULL) +
+  theme_minimal(base_size = 10) + theme(legend.position = "bottom")
+```
+
+```{r review-rule}
+# The recommended rule: each batch, review the riskiest 20% by random forest score
+n_flag   <- ceiling(0.2 * nrow(test))
+flag     <- rep("Not reviewed", nrow(test))
+set.seed(6351)
+flag[rank(-rf_prob, ties.method = "random") <= n_flag] <- "Reviewed"
+flag     <- factor(flag, levels = c("Reviewed", "Not reviewed"))
+rule_tab <- table(`Team action` = flag, Actual = test$late)
+hit_rate <- rule_tab["Reviewed", "Late"] / n_flag
+rule_show <- data.frame(`Team action` = c("Reviewed (riskiest 20%)", "Not reviewed"),
+                        `Actually late` = rule_tab[, "Late"],
+                        `Actually on time` = format(rule_tab[, "OnTime"], big.mark = ","),
+                        check.names = FALSE, row.names = NULL)
+kable(rule_show, align = "lrr",
+      caption = "Table 9. Test set result of the rule 'review the riskiest 20% by random forest score'")
+```
+
+```{r dashboard}
+dash <- data.frame(
+  Measure = c("Best ranking model", "AUC", "Late shipments found in top 20%",
+              "Late share in the review list", "Late share overall"),
+  Result  = c(best_model, f3(res[best_model, "AUC"]),
+              paste0(rule_tab["Reviewed", "Late"], " of ", sum(test$late == "Late"),
+                     " (", pct(res["Random forest", "Late caught in top 20%"]), ")"),
+              pct(hit_rate), pct(mean(test$late == "Late"))))
+kable(dash, caption = "Table 10. One-page summary for the planning team")
+```
+
+**Review rule.** `r pct(hit_rate)` of the reviewed shipments are truly late, about `r round(hit_rate / mean(test$late == "Late"), 1)` times the overall rate (Table 9). With more capacity, reviewing 30% finds `r pct(caught_top(rf_prob, 0.3), 0)` of late shipments and 40% finds `r pct(caught_top(rf_prob, 0.4), 0)` (Figure 11).
+
+
+
+# 7. Insights & Recommendations
+
+**Insight 1: No single factor explains lateness.** In the random forest, `r imp_labels[1]`, `r imp_labels[2]` and `r imp_labels[3]` matter most (Figure 9). RDC orders were late `r pct(rdc_rate)` of the time against `r pct(direct_rate)` for direct orders, and RDC truck shipments were worst at `r pct(rdc_truck)` (Figure 2).
+
+**Insight 2: Some countries carry far more risk.** `r as.character(r_country$level[which.max(r_country$late_rate)])` ran `r pct(max(r_country$late_rate))` late against `r pct(min(r_country$late_rate))` for `r as.character(r_country$level[which.min(r_country$late_rate)])` (Figure 3), and most country effects hold after controlling for route and order size (Table 6).
+
+**Insight 3: Larger orders slip more often.** Late shipments have a median value about `r round(med_val["Late"] / med_val["OnTime"], 1)` times that of on-time ones.
+
+**Insight 4: A ranked list beats a yes/no call.** No model is useful at the 0.5 cut-off, but the random forest's top 20% holds `r pct(res["Random forest", "Late caught in top 20%"])` of late shipments.
+
+**Recommendations**
+
+1. **Run a weekly risk list.** Score open shipments with the random forest and review the riskiest 20%: confirm dispatch dates, pre-book transport and alert the country. *Owner: Supply Planning.*
+2. **Explain each flag.** Use the Table 6 odds ratios to show why a shipment was flagged. *Owner: Analytics.*
+3. **Fix the riskiest lanes.** Review carrier performance and lead times for RDC truck and direct ocean shipments. *Owner: Logistics.*
+4. **Plan large orders earlier.** Add buffer days or split them when stock allows. *Owner: Supply Planning.*
+5. **Retrain quarterly**, since late rates shift over time (Figure 5). *Owner: Analytics.*
+
+**Limitations.** The data ends in `r max(ship$year)`, so the model shows the method rather than a ready tool. The random split mixes years; a time-based split would be a stricter test. Carrier, customs and lead-time details are missing, and "late" treats a one-day and a three-month miss the same.
+
+# References
+
+Singh, R. (2026). *BZAN 6351 course slides* [Lecture slides: EDA, statistics, regression and machine learning]. Decision and Information Sciences, C. T. Bauer College of Business, University of Houston.
+
+U.S. Agency for International Development. (2017). *Supply Chain Shipment Pricing Data* [Dataset]. Data.gov. https://catalog.data.gov/dataset/supply-chain-shipment-pricing-data
+
+\newpage
+
+# Appendix A: Full R Code
+
+```{r ref.label=knitr::all_labels(), echo=TRUE, eval=FALSE}
+```
+
+# Appendix B: Session Info
+
+```{r session-info, echo=TRUE}
+sessionInfo()
+```
